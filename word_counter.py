@@ -1,0 +1,402 @@
+"""WordCounter: local, aggregate Windows typing statistics (no text logging).
+
+Requires: pynput, psutil, pystray, pillow. Windows only.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sys
+import threading
+from datetime import date, datetime, timedelta
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, messagebox
+import winreg
+
+import psutil
+import pystray
+from PIL import Image, ImageDraw
+from pynput import keyboard
+
+APP_NAME = "WordCounter"
+ROOT = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
+DATA_FILE = ROOT / "daily.json"
+CONFIG_FILE = ROOT / "config.json"
+SAVE_INTERVAL_SECONDS = 600  # 10 minutes. Writes only when dirty.
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+DEFAULT_CONFIG = {
+    "privacy_mode": False,  # True = only track specifically allowed executables
+    "allowed_processes": ["notepad.exe", "winword.exe", "code.exe"],
+    "excluded_processes": [
+        "keepass.exe", "keepassxc.exe", "bitwarden.exe", "1password.exe",
+        "lastpass.exe", "credentialuibroker.exe"
+    ],
+}
+
+user32 = ctypes.windll.user32
+user32.GetForegroundWindow.restype = ctypes.c_void_p
+user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+
+
+def read_json(path: Path, default):
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            return json.load(stream)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return default
+
+
+def write_json_atomic(path: Path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def normalize_process_names(value):
+    if not isinstance(value, list):
+        return set()
+    return {v.strip().lower() for v in value if isinstance(v, str) and v.strip()}
+
+
+def startup_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    interpreter = Path(sys.executable)
+    if interpreter.name.lower() == "python.exe":
+        candidate = interpreter.with_name("pythonw.exe")
+        if candidate.is_file():
+            interpreter = candidate
+    return f'"{interpreter}" "{Path(__file__).resolve()}"'
+
+
+def is_autostart_enabled():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            current, _ = winreg.QueryValueEx(key, APP_NAME)
+        return current == startup_command()
+    except OSError:
+        return False
+
+
+def set_autostart(enabled):
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, startup_command())
+        else:
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass
+
+
+class WordCounter:
+    def __init__(self):
+        self.lock = threading.RLock()
+        raw = read_json(DATA_FILE, {})
+        self.counts = {k: v for k, v in raw.items()
+                       if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0} if isinstance(raw, dict) else {}
+        config = read_json(CONFIG_FILE, {})
+        if not isinstance(config, dict):
+            config = {}
+        self.config = {**DEFAULT_CONFIG, **config}
+        self.paused = False
+        self.in_word = False
+        self.active_day = date.today().isoformat()
+        self.last_window = None
+        self.last_process = None
+        self.last_process_name = None
+        self.dirty = False
+        self.f9_down = False
+        self.modifiers = set()
+        self.stop_event = threading.Event()
+        self.icon = None
+        self.listener = None
+        self.stats_window_open = False
+
+    def save(self, force=False):
+        with self.lock:
+            if not self.dirty and not force:
+                return
+            # Keep the lock during write so concurrent writes cannot overwrite newer totals.
+            write_json_atomic(DATA_FILE, self.counts)
+            self.dirty = False
+
+    def save_config(self):
+        with self.lock:
+            write_json_atomic(CONFIG_FILE, self.config)
+
+    def roll_day(self):
+        today = date.today().isoformat()
+        if today != self.active_day:
+            self.active_day = today
+            self.in_word = False
+
+    def foreground_allowed(self):
+        hwnd = user32.GetForegroundWindow()
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        # Reset word boundary across windows (including two windows of one process).
+        if (hwnd, pid.value) != self.last_window:
+            self.in_word = False
+            self.last_window = (hwnd, pid.value)
+        if pid.value != self.last_process:
+            self.last_process = pid.value
+            try:
+                self.last_process_name = psutil.Process(pid.value).name().lower()
+            except (psutil.Error, OSError):
+                self.last_process_name = None  # Unknown = do not track.
+        name = self.last_process_name
+        if not name:
+            return False
+        excluded = normalize_process_names(self.config.get("excluded_processes"))
+        if name in excluded:
+            return False
+        if self.config.get("privacy_mode", False):
+            return name in normalize_process_names(self.config.get("allowed_processes"))
+        return True
+
+    @staticmethod
+    def modifier_name(key):
+        if key in (keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r):
+            return "ctrl"
+        if key in (keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.alt_gr):
+            return "alt"
+        if key in (keyboard.Key.cmd, keyboard.Key.cmd_l, keyboard.Key.cmd_r):
+            return "win"
+        return None
+
+    def on_press(self, key):
+        with self.lock:
+            if key == keyboard.Key.f9:
+                if not self.f9_down:
+                    self.paused = not self.paused
+                    self.in_word = False
+                    self.refresh_menu()
+                self.f9_down = True
+                return
+            modifier = self.modifier_name(key)
+            if modifier:
+                self.modifiers.add(modifier)
+                return
+            self.roll_day()
+            if self.paused or self.modifiers or not self.foreground_allowed():
+                self.in_word = False
+                return
+            char = getattr(key, "char", None)
+            if isinstance(char, str) and char:
+                # Never store characters; only inspect a boolean character class.
+                is_word_char = char.isalnum()
+                if is_word_char and not self.in_word:
+                    self.counts[self.active_day] = self.counts.get(self.active_day, 0) + 1
+                    self.dirty = True
+                self.in_word = is_word_char
+            elif key in (keyboard.Key.space, keyboard.Key.enter, keyboard.Key.tab,
+                         keyboard.Key.backspace, keyboard.Key.delete, keyboard.Key.left,
+                         keyboard.Key.right, keyboard.Key.up, keyboard.Key.down,
+                         keyboard.Key.home, keyboard.Key.end, keyboard.Key.esc):
+                self.in_word = False
+
+    def on_release(self, key):
+        with self.lock:
+            if key == keyboard.Key.f9:
+                self.f9_down = False
+            modifier = self.modifier_name(key)
+            if modifier:
+                self.modifiers.discard(modifier)
+
+    def refresh_menu(self):
+        if self.icon:
+            self.icon.update_menu()
+
+    def toggle_pause(self, icon=None, item=None):
+        with self.lock:
+            self.paused = not self.paused
+            self.in_word = False
+        self.refresh_menu()
+
+    def toggle_privacy(self, icon=None, item=None):
+        with self.lock:
+            self.config["privacy_mode"] = not self.config.get("privacy_mode", False)
+            self.in_word = False
+            self.save_config()
+        self.refresh_menu()
+
+    def toggle_autostart(self, icon=None, item=None):
+        try:
+            set_autostart(not is_autostart_enabled())
+        except OSError as exc:
+            self.show_error(f"Cannot modify Windows startup setting:\n{exc}")
+        self.refresh_menu()
+
+    def show_error(self, msg):
+        def show():
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror(APP_NAME, msg, parent=root)
+            root.destroy()
+        threading.Thread(target=show, daemon=True).start()
+
+    def summary(self):
+        with self.lock:
+            self.roll_day()
+            counts = dict(self.counts)
+        today = date.today()
+        def total(days):
+            values = [counts.get((today - timedelta(days=i)).isoformat(), 0) for i in range(days)]
+            return sum(values), sum(v > 0 for v in values)
+        t7, a7 = total(7)
+        t30, a30 = total(30)
+        return {
+            "Today": counts.get(today.isoformat(), 0),
+            "Yesterday": counts.get((today - timedelta(days=1)).isoformat(), 0),
+            "7-day average (calendar days)": round(t7 / 7, 1),
+            "30-day average (calendar days)": round(t30 / 30, 1),
+            "7-day average (active days)": round(t7 / a7, 1) if a7 else 0,
+            "30-day average (active days)": round(t30 / a30, 1) if a30 else 0,
+            "Best day": max(counts.values(), default=0),
+            "All-time total": sum(counts.values()),
+        }
+
+    def show_stats(self, icon=None, item=None):
+        with self.lock:
+            if self.stats_window_open:
+                return
+            self.stats_window_open = True
+
+        def run():
+            try:
+                root = tk.Tk()
+                root.title("WordCounter — Statistics")
+                root.geometry("470x410")
+                root.resizable(False, False)
+                frame = ttk.Frame(root, padding=18)
+                frame.pack(fill="both", expand=True)
+                ttk.Label(frame, text="Typing statistics (approximate word starts)",
+                          font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 12))
+                rows = {}
+                for label in self.summary():
+                    row = ttk.Frame(frame)
+                    row.pack(fill="x", pady=3)
+                    ttk.Label(row, text=label).pack(side="left")
+                    value = ttk.Label(row, font=("Segoe UI", 10, "bold"))
+                    value.pack(side="right")
+                    rows[label] = value
+                ttk.Separator(frame).pack(fill="x", pady=12)
+                status = ttk.Label(frame, wraplength=430)
+                status.pack(anchor="w")
+                ttk.Label(frame, text=f"Local data: {DATA_FILE}", wraplength=430).pack(anchor="w", pady=7)
+
+                def redraw():
+                    if not root.winfo_exists():
+                        return
+                    for name, value in self.summary().items():
+                        rows[name].configure(text=f"{value:,}")
+                    with self.lock:
+                        status.configure(text=("PAUSED" if self.paused else "TRACKING") +
+                                         (" · Allowlist privacy mode" if self.config.get("privacy_mode")
+                                          else " · Exclusion-list mode"))
+                    root.after(1000, redraw)
+
+                def close():
+                    with self.lock:
+                        self.stats_window_open = False
+                    root.destroy()
+                root.protocol("WM_DELETE_WINDOW", close)
+                redraw()
+                root.mainloop()
+            finally:
+                with self.lock:
+                    self.stats_window_open = False
+        threading.Thread(target=run, daemon=True).start()
+
+    def open_settings(self, icon=None, item=None):
+        try:
+            ROOT.mkdir(parents=True, exist_ok=True)
+            if not CONFIG_FILE.exists():
+                self.save_config()
+            os.startfile(str(CONFIG_FILE))
+        except OSError as exc:
+            self.show_error(str(exc))
+
+    def reload_settings(self, icon=None, item=None):
+        loaded = read_json(CONFIG_FILE, {})
+        if not isinstance(loaded, dict):
+            self.show_error("Settings file is not a JSON object.")
+            return
+        with self.lock:
+            self.config = {**DEFAULT_CONFIG, **loaded}
+            self.in_word = False
+        self.refresh_menu()
+
+    def exit(self, icon=None, item=None):
+        self.stop_event.set()
+        if self.listener:
+            self.listener.stop()
+        try:
+            self.save()
+        except OSError as exc:
+            self.show_error(f"Could not save statistics: {exc}")
+        if self.icon:
+            self.icon.stop()
+
+    def save_loop(self):
+        while not self.stop_event.wait(SAVE_INTERVAL_SECONDS):
+            try:
+                self.save()
+            except OSError:
+                # Retry next interval, retain counters in memory.
+                pass
+
+    @staticmethod
+    def make_icon():
+        im = Image.new("RGBA", (64, 64), (33, 52, 82, 255))
+        draw = ImageDraw.Draw(im)
+        draw.rounded_rectangle((7, 17, 57, 48), radius=5, fill="white")
+        for y in (23, 31):
+            for x in (14, 23, 32, 41):
+                draw.rectangle((x, y, x + 5, y + 4), fill=(33, 52, 82))
+        draw.rectangle((20, 40, 44, 43), fill=(33, 52, 82))
+        return im
+
+    def run(self):
+        self.listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
+        self.listener.start()
+        threading.Thread(target=self.save_loop, daemon=True).start()
+        self.icon = pystray.Icon(APP_NAME, self.make_icon(), APP_NAME,
+            menu=pystray.Menu(
+                pystray.MenuItem("Statistics", self.show_stats, default=True),
+                pystray.MenuItem("Pause / Resume (F9)", self.toggle_pause,
+                                 checked=lambda item: self.paused),
+                pystray.MenuItem("Privacy Mode: allowlist only", self.toggle_privacy,
+                                 checked=lambda item: bool(self.config.get("privacy_mode"))),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Open settings JSON", self.open_settings),
+                pystray.MenuItem("Reload settings JSON", self.reload_settings),
+                pystray.MenuItem("Start with Windows", self.toggle_autostart,
+                                 checked=lambda item: is_autostart_enabled()),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Exit", self.exit),
+            ))
+        try:
+            self.icon.run()
+        finally:
+            self.stop_event.set()
+            self.listener.stop()
+            self.save()
+
+
+if __name__ == "__main__":
+    if sys.platform != "win32":
+        raise SystemExit("WordCounter currently supports Windows only.")
+    WordCounter().run()

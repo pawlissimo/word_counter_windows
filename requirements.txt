@@ -1,0 +1,4 @@
+pynput>=1.7,<2
+psutil>=5.9,<8
+pystray>=0.19,<1
+Pillow>=10,<13
