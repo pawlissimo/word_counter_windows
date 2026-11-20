@@ -19,6 +19,7 @@ For a terminal-free launch, use `pythonw.exe word_counter.py` (or toggle **Start
 - Double-click the icon (or choose **Statistics**) to view Today, Yesterday, 7/30-day means (calendar-day and active-day), record day and all-time total.
 - **Pause / Resume**: toggles monitoring (also F9 global hotkey).
 - **Privacy Mode**: *allowlist* only — process names in `allowed_processes` are counted; all others ignored.
+- **Restart keyboard listener**: re-creates the global keyboard hook and resets key state, in case counting stops (e.g. after sleep). A background watchdog also does this automatically — every 15 minutes defensively, or immediately if the listener thread is found to have died — since Windows can silently drop a low-level keyboard hook (notably around lock/unlock or sleep) without any error.
 - **Start with Windows**: toggles per-user autostart.
 - **Open settings JSON** / **Reload settings JSON**: edit and reload process allowlist/exclusions.
 - **Exit**: saves data and quits.

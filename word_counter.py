@@ -25,6 +25,10 @@ ROOT = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 DATA_FILE = ROOT / "daily.json"
 CONFIG_FILE = ROOT / "config.json"
 SAVE_INTERVAL_SECONDS = 600  # 10 minutes. Writes only when dirty.
+WATCHDOG_INTERVAL_SECONDS = 60    # how often the listener health is checked
+LISTENER_REFRESH_SECONDS = 900    # defensive re-arm cadence: Windows can silently drop a
+                                   # low-level keyboard hook (e.g. around lock/unlock or sleep)
+                                   # without the listener thread itself dying or erroring.
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULT_CONFIG = {
     "privacy_mode": False,  # True = only track specifically allowed executables
@@ -39,6 +43,10 @@ user32 = ctypes.windll.user32
 user32.GetForegroundWindow.restype = ctypes.c_void_p
 user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
 user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+# Virtual-key codes used to verify that a tracked modifier is still physically held.
+MODIFIER_VKS = {"ctrl": (0x11,), "alt": (0x12,), "win": (0x5B, 0x5C)}
 
 
 def read_json(path: Path, default):
@@ -189,6 +197,10 @@ class WordCounter:
             if modifier:
                 self.modifiers.add(modifier)
                 return
+            # Release events are lost when the secure desktop takes over (Win+L, Ctrl+Alt+Del),
+            # so drop modifiers that are no longer actually held.
+            self.modifiers = {m for m in self.modifiers
+                              if any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in MODIFIER_VKS[m])}
             self.roll_day()
             if self.paused or self.modifiers or not self.foreground_allowed():
                 self.in_word = False
@@ -214,6 +226,32 @@ class WordCounter:
             modifier = self.modifier_name(key)
             if modifier:
                 self.modifiers.discard(modifier)
+
+    def start_listener(self):
+        self.listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
+        self.listener.start()
+
+    def restart_listener(self, icon=None, item=None):
+        old = self.listener
+        if old:
+            old.stop()
+        with self.lock:
+            self.modifiers.clear()
+            self.f9_down = False
+            self.in_word = False
+        self.start_listener()
+
+    def watchdog_loop(self):
+        since_refresh = 0
+        while not self.stop_event.wait(WATCHDOG_INTERVAL_SECONDS):
+            since_refresh += WATCHDOG_INTERVAL_SECONDS
+            crashed = not (self.listener and self.listener.is_alive())
+            if crashed or since_refresh >= LISTENER_REFRESH_SECONDS:
+                since_refresh = 0
+                try:
+                    self.restart_listener()
+                except Exception:
+                    pass  # Retry on the next tick; keep the watchdog itself alive.
 
     def refresh_menu(self):
         if self.icon:
@@ -370,9 +408,9 @@ class WordCounter:
         return im
 
     def run(self):
-        self.listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
-        self.listener.start()
+        self.start_listener()
         threading.Thread(target=self.save_loop, daemon=True).start()
+        threading.Thread(target=self.watchdog_loop, daemon=True).start()
         self.icon = pystray.Icon(APP_NAME, self.make_icon(), APP_NAME,
             menu=pystray.Menu(
                 pystray.MenuItem("Statistics", self.show_stats, default=True),
@@ -383,6 +421,7 @@ class WordCounter:
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Open settings JSON", self.open_settings),
                 pystray.MenuItem("Reload settings JSON", self.reload_settings),
+                pystray.MenuItem("Restart keyboard listener", self.restart_listener),
                 pystray.MenuItem("Start with Windows", self.toggle_autostart,
                                  checked=lambda item: is_autostart_enabled()),
                 pystray.Menu.SEPARATOR,
