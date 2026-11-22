@@ -47,6 +47,22 @@ user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 # Virtual-key codes used to verify that a tracked modifier is still physically held.
 MODIFIER_VKS = {"ctrl": (0x11,), "alt": (0x12,), "win": (0x5B, 0x5C)}
+SPI_GETWORKAREA = 0x0030
+user32.SystemParametersInfoW.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+user32.SystemParametersInfoW.restype = ctypes.c_int
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+def work_area():
+    """Screen area excluding the taskbar, or None if the query fails."""
+    rect = RECT()
+    if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+        return rect.left, rect.top, rect.right, rect.bottom
+    return None
 
 
 def read_json(path: Path, default):
@@ -295,6 +311,7 @@ class WordCounter:
             return sum(values), sum(v > 0 for v in values)
         t7, a7 = total(7)
         t30, a30 = total(30)
+        recorded_days = sorted(counts)
         return {
             "Today": counts.get(today.isoformat(), 0),
             "Yesterday": counts.get((today - timedelta(days=1)).isoformat(), 0),
@@ -304,7 +321,19 @@ class WordCounter:
             "30-day average (active days)": round(t30 / a30, 1) if a30 else 0,
             "Best day": max(counts.values(), default=0),
             "All-time total": sum(counts.values()),
+            "First recorded day": recorded_days[0] if recorded_days else "—",
+            "Last recorded day": recorded_days[-1] if recorded_days else "—",
         }
+
+    def recent_daily_counts(self, days=7):
+        """Oldest-to-newest (date, count) pairs for the last `days` calendar days."""
+        with self.lock:
+            self.roll_day()
+            counts = dict(self.counts)
+        today = date.today()
+        return [((today - timedelta(days=i)).isoformat(),
+                  counts.get((today - timedelta(days=i)).isoformat(), 0))
+                for i in range(days - 1, -1, -1)]
 
     def show_stats(self, icon=None, item=None):
         with self.lock:
@@ -316,7 +345,15 @@ class WordCounter:
             try:
                 root = tk.Tk()
                 root.title("WordCounter — Statistics")
-                root.geometry("470x410")
+                width, height = 470, 560
+                area = work_area()
+                if area:
+                    left, top, right, bottom = area
+                    x, y = right - width - 20, bottom - height - 20
+                else:
+                    x = root.winfo_screenwidth() - width - 20
+                    y = root.winfo_screenheight() - height - 60
+                root.geometry(f"{width}x{height}+{x}+{y}")
                 root.resizable(False, False)
                 frame = ttk.Frame(root, padding=18)
                 frame.pack(fill="both", expand=True)
@@ -331,6 +368,10 @@ class WordCounter:
                     value.pack(side="right")
                     rows[label] = value
                 ttk.Separator(frame).pack(fill="x", pady=12)
+                ttk.Label(frame, text="Last 7 days", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+                histogram = tk.Canvas(frame, width=430, height=150, highlightthickness=0)
+                histogram.pack(fill="x", pady=(4, 12))
+                ttk.Separator(frame).pack(fill="x", pady=(0, 12))
                 status = ttk.Label(frame, wraplength=430)
                 status.pack(anchor="w")
                 ttk.Label(frame, text=f"Local data: {DATA_FILE}", wraplength=430).pack(anchor="w", pady=7)
@@ -339,7 +380,8 @@ class WordCounter:
                     if not root.winfo_exists():
                         return
                     for name, value in self.summary().items():
-                        rows[name].configure(text=f"{value:,}")
+                        rows[name].configure(text=f"{value:,}" if isinstance(value, (int, float)) else str(value))
+                    self.draw_histogram(histogram, self.recent_daily_counts(7))
                     with self.lock:
                         status.configure(text=("PAUSED" if self.paused else "TRACKING") +
                                          (" · Allowlist privacy mode" if self.config.get("privacy_mode")
@@ -406,6 +448,24 @@ class WordCounter:
                 draw.rectangle((x, y, x + 5, y + 4), fill=(33, 52, 82))
         draw.rectangle((20, 40, 44, 43), fill=(33, 52, 82))
         return im
+
+    @staticmethod
+    def draw_histogram(canvas, data):
+        """Simple bar chart of oldest-to-newest (date, count) pairs onto a tk.Canvas."""
+        canvas.delete("all")
+        width = canvas.winfo_width() or int(canvas["width"])
+        height = canvas.winfo_height() or int(canvas["height"])
+        axis_y = height - 18
+        max_value = max((v for _, v in data), default=0) or 1
+        slot = width / len(data) if data else width
+        for i, (day, value) in enumerate(data):
+            x0, x1 = i * slot + 6, (i + 1) * slot - 6
+            bar_h = (value / max_value) * (axis_y - 16)
+            y0, y1 = axis_y - bar_h, axis_y
+            canvas.create_rectangle(x0, y0, x1, y1, fill="#3B6EA5", outline="")
+            canvas.create_text((x0 + x1) / 2, y0 - 8, text=f"{value:,}", font=("Segoe UI", 8))
+            label = datetime.fromisoformat(day).strftime("%d.%m")
+            canvas.create_text((x0 + x1) / 2, axis_y + 9, text=label, font=("Segoe UI", 8))
 
     def run(self):
         self.start_listener()
