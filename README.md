@@ -16,7 +16,8 @@ For a terminal-free launch, use `pythonw.exe word_counter.py` (or toggle **Start
 
 ## System tray
 
-- Double-click the icon (or choose **Statistics**) to view Today, Yesterday, 7/30-day means (calendar-day and active-day), record day and all-time total.
+- Double-click the icon (or choose **Statistics**) to view Today, Yesterday, 7/30-day means (calendar-day and active-day), record day, all-time total, first/last recorded day, and a last-7-days bar chart. The window has a **Today's count** button to switch to the overlay below.
+- **Today's count (always on top)**: a small always-on-top window showing just today's word count, with a **Detailed statistics** button to switch back to the full Statistics window. Opening it again while it's already open is a no-op.
 - **Pause / Resume**: toggles monitoring (also F9 global hotkey).
 - **Privacy Mode**: *allowlist* only — process names in `allowed_processes` are counted; all others ignored.
 - **Restart keyboard listener**: re-creates the global keyboard hook and resets key state, in case counting stops (e.g. after sleep). A background watchdog also does this automatically — every 15 minutes defensively, or immediately if the listener thread is found to have died — since Windows can silently drop a low-level keyboard hook (notably around lock/unlock or sleep) without any error.

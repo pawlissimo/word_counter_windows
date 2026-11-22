@@ -62,6 +62,10 @@ NAV_KEYS = frozenset({
 SPI_GETWORKAREA = 0x0030
 user32.SystemParametersInfoW.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
 user32.SystemParametersInfoW.restype = ctypes.c_int
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+SM_CXSCREEN, SM_CYSCREEN = 0, 1
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 
 
 class RECT(ctypes.Structure):
@@ -75,6 +79,36 @@ def work_area():
     if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
         return rect.left, rect.top, rect.right, rect.bottom
     return None
+
+
+def corner_geometry(width, height, corner, margin=20):
+    """tk geometry string placing a width x height window in a screen corner.
+
+    corner: "bottom-right" or "top-right". Uses the taskbar-aware work area
+    when available, falling back to the full primary-monitor resolution.
+    """
+    area = work_area()
+    if area:
+        left, top, right, bottom = area
+    else:
+        left, top = 0, 0
+        right, bottom = user32.GetSystemMetrics(SM_CXSCREEN), user32.GetSystemMetrics(SM_CYSCREEN)
+    x = right - width - margin
+    y = (bottom - height - margin) if corner == "bottom-right" else (top + margin)
+    return f"{width}x{height}+{x}+{y}"
+
+
+def position_on_screen(x, y, width, height):
+    """Whether a width x height window at (x, y) still overlaps some monitor.
+
+    Checks the full multi-monitor virtual desktop, not just the primary screen,
+    so a position remembered on a secondary monitor remains valid.
+    """
+    left = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    top = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    right = left + user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    bottom = top + user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    return x + width > left and x < right and y + height > top and y < bottom
 
 
 def read_json(path: Path, default):
@@ -159,6 +193,8 @@ class WordCounter:
         self.icon = None
         self.listener = None
         self.stats_window_open = False
+        self.today_overlay_open = False
+        self.today_overlay_pos = None  # In-memory only: reset to the default corner on app restart.
 
     def _apply_config(self, config):
         self.config = {**DEFAULT_CONFIG, **config}
@@ -309,6 +345,21 @@ class WordCounter:
             root.destroy()
         threading.Thread(target=show, daemon=True).start()
 
+    def _open_window(self, flag_attr, build):
+        """Run `build()` in its own thread, guarded so only one instance is open at a time."""
+        with self.lock:
+            if getattr(self, flag_attr):
+                return
+            setattr(self, flag_attr, True)
+
+        def run():
+            try:
+                build()
+            finally:
+                with self.lock:
+                    setattr(self, flag_attr, False)
+        threading.Thread(target=run, daemon=True).start()
+
     def _snapshot_counts(self):
         with self.lock:
             self.roll_day()
@@ -347,70 +398,123 @@ class WordCounter:
                 for i in range(days - 1, -1, -1)]
 
     def show_stats(self, icon=None, item=None):
-        with self.lock:
-            if self.stats_window_open:
+        self._open_window("stats_window_open", self._run_stats_window)
+
+    def _run_stats_window(self):
+        root = tk.Tk()
+        root.title("WordCounter")
+        width, height = 470, 560
+        root.geometry(corner_geometry(width, height, "bottom-right"))
+        root.resizable(False, False)
+        frame = ttk.Frame(root, padding=18)
+        frame.pack(fill="both", expand=True)
+        header = ttk.Frame(frame)
+        header.pack(fill="x", pady=(0, 12))
+        ttk.Label(header, text="Typing statistics", font=("Segoe UI", 11, "bold")).pack(side="left")
+
+        def close():
+            with self.lock:
+                self.stats_window_open = False
+            root.destroy()
+
+        def switch_to_overlay():
+            close()
+            self.show_today_overlay()
+
+        ttk.Button(header, text="Today's count", command=switch_to_overlay).pack(side="right")
+        rows = {}
+        for label in self.summary():
+            row = ttk.Frame(frame)
+            row.pack(fill="x", pady=3)
+            ttk.Label(row, text=label).pack(side="left")
+            value = ttk.Label(row, font=("Segoe UI", 10, "bold"))
+            value.pack(side="right")
+            rows[label] = value
+        ttk.Separator(frame).pack(fill="x", pady=12)
+        ttk.Label(frame, text="Last 7 days", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        histogram = tk.Canvas(frame, width=430, height=150, highlightthickness=0)
+        histogram.pack(fill="x", pady=(4, 12))
+        ttk.Separator(frame).pack(fill="x", pady=(0, 12))
+        status = ttk.Label(frame, wraplength=430)
+        status.pack(anchor="w")
+        ttk.Label(frame, text=f"Local data: {DATA_FILE}", wraplength=430).pack(anchor="w", pady=7)
+
+        def redraw():
+            if not root.winfo_exists():
                 return
-            self.stats_window_open = True
+            counts = self._snapshot_counts()
+            for name, value in self.summary(counts).items():
+                rows[name].configure(text=f"{value:,}" if isinstance(value, (int, float)) else str(value))
+            self.draw_histogram(histogram, self.recent_daily_counts(7, counts))
+            with self.lock:
+                status.configure(text=("PAUSED" if self.paused else "TRACKING") +
+                                 (" · Allowlist privacy mode" if self.config.get("privacy_mode")
+                                  else " · Exclusion-list mode"))
+            root.after(1000, redraw)
 
-        def run():
-            try:
-                root = tk.Tk()
-                root.title("WordCounter — Statistics")
-                width, height = 470, 560
-                area = work_area()
-                if area:
-                    left, top, right, bottom = area
-                    x, y = right - width - 20, bottom - height - 20
-                else:
-                    x = root.winfo_screenwidth() - width - 20
-                    y = root.winfo_screenheight() - height - 60
-                root.geometry(f"{width}x{height}+{x}+{y}")
-                root.resizable(False, False)
-                frame = ttk.Frame(root, padding=18)
-                frame.pack(fill="both", expand=True)
-                ttk.Label(frame, text="Typing statistics (approximate word starts)",
-                          font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 12))
-                rows = {}
-                for label in self.summary():
-                    row = ttk.Frame(frame)
-                    row.pack(fill="x", pady=3)
-                    ttk.Label(row, text=label).pack(side="left")
-                    value = ttk.Label(row, font=("Segoe UI", 10, "bold"))
-                    value.pack(side="right")
-                    rows[label] = value
-                ttk.Separator(frame).pack(fill="x", pady=12)
-                ttk.Label(frame, text="Last 7 days", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-                histogram = tk.Canvas(frame, width=430, height=150, highlightthickness=0)
-                histogram.pack(fill="x", pady=(4, 12))
-                ttk.Separator(frame).pack(fill="x", pady=(0, 12))
-                status = ttk.Label(frame, wraplength=430)
-                status.pack(anchor="w")
-                ttk.Label(frame, text=f"Local data: {DATA_FILE}", wraplength=430).pack(anchor="w", pady=7)
+        root.protocol("WM_DELETE_WINDOW", close)
+        redraw()
+        root.mainloop()
 
-                def redraw():
-                    if not root.winfo_exists():
-                        return
-                    counts = self._snapshot_counts()
-                    for name, value in self.summary(counts).items():
-                        rows[name].configure(text=f"{value:,}" if isinstance(value, (int, float)) else str(value))
-                    self.draw_histogram(histogram, self.recent_daily_counts(7, counts))
-                    with self.lock:
-                        status.configure(text=("PAUSED" if self.paused else "TRACKING") +
-                                         (" · Allowlist privacy mode" if self.config.get("privacy_mode")
-                                          else " · Exclusion-list mode"))
-                    root.after(1000, redraw)
+    def show_today_overlay(self, icon=None, item=None):
+        self._open_window("today_overlay_open", self._run_today_overlay)
 
-                def close():
-                    with self.lock:
-                        self.stats_window_open = False
-                    root.destroy()
-                root.protocol("WM_DELETE_WINDOW", close)
-                redraw()
-                root.mainloop()
-            finally:
-                with self.lock:
-                    self.stats_window_open = False
-        threading.Thread(target=run, daemon=True).start()
+    def _run_today_overlay(self):
+        root = tk.Tk()
+        root.title("WordCounter — Today")
+        width, height = 160, 60
+        pos = self.today_overlay_pos
+        if pos and position_on_screen(*pos, width, height):
+            root.geometry(f"{width}x{height}+{pos[0]}+{pos[1]}")
+        else:
+            root.geometry(corner_geometry(width, height, "top-right"))
+        root.resizable(False, False)
+        root.attributes("-topmost", True)
+        frame = ttk.Frame(root, padding=12)
+        frame.pack(fill="both", expand=True)
+        value = ttk.Label(frame, font=("Segoe UI", 10, "bold"))
+        value.pack(side="left")
+
+        # The title bar alone isn't always draggable for a tiny topmost window,
+        # so also allow dragging by the window's background and the counter label.
+        def start_drag(event):
+            root._drag_offset = (event.x_root - root.winfo_x(), event.y_root - root.winfo_y())
+
+        def do_drag(event):
+            offset = getattr(root, "_drag_offset", None)
+            if offset is None:
+                return
+            ox, oy = offset
+            root.geometry(f"+{event.x_root - ox}+{event.y_root - oy}")
+
+        for widget in (root, frame, value):
+            widget.bind("<ButtonPress-1>", start_drag)
+            widget.bind("<B1-Motion>", do_drag)
+
+        def close():
+            with self.lock:
+                self.today_overlay_pos = (root.winfo_x(), root.winfo_y())
+                self.today_overlay_open = False
+            root.destroy()
+
+        def switch_to_stats():
+            close()
+            self.show_stats()
+
+        ttk.Button(frame, text="More", command=switch_to_stats).pack(side="right")
+
+        def redraw():
+            if not root.winfo_exists():
+                return
+            with self.lock:
+                self.roll_day()
+                today_count = self.counts.get(self.active_day, 0)
+            value.configure(text=f"{today_count:,}")
+            root.after(1000, redraw)
+
+        root.protocol("WM_DELETE_WINDOW", close)
+        redraw()
+        root.mainloop()
 
     def open_settings(self, icon=None, item=None):
         try:
@@ -485,7 +589,8 @@ class WordCounter:
         threading.Thread(target=self.watchdog_loop, daemon=True).start()
         self.icon = pystray.Icon(APP_NAME, self.make_icon(), APP_NAME,
             menu=pystray.Menu(
-                pystray.MenuItem("Statistics", self.show_stats, default=True),
+                pystray.MenuItem("Today's count", self.show_today_overlay, default=True),
+                pystray.MenuItem("Advanced statistics", self.show_stats),
                 pystray.MenuItem("Pause / Resume (F9)", self.toggle_pause,
                                  checked=lambda item: self.paused),
                 pystray.MenuItem("Privacy Mode: allowlist only", self.toggle_privacy,
