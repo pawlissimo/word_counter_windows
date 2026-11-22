@@ -47,6 +47,18 @@ user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 # Virtual-key codes used to verify that a tracked modifier is still physically held.
 MODIFIER_VKS = {"ctrl": (0x11,), "alt": (0x12,), "win": (0x5B, 0x5C)}
+# O(1) lookups for the global-hook hot path (runs on every keystroke system-wide).
+MODIFIER_KEYS = {
+    keyboard.Key.ctrl: "ctrl", keyboard.Key.ctrl_l: "ctrl", keyboard.Key.ctrl_r: "ctrl",
+    keyboard.Key.alt: "alt", keyboard.Key.alt_l: "alt", keyboard.Key.alt_r: "alt",
+    keyboard.Key.alt_gr: "alt",
+    keyboard.Key.cmd: "win", keyboard.Key.cmd_l: "win", keyboard.Key.cmd_r: "win",
+}
+NAV_KEYS = frozenset({
+    keyboard.Key.space, keyboard.Key.enter, keyboard.Key.tab, keyboard.Key.backspace,
+    keyboard.Key.delete, keyboard.Key.left, keyboard.Key.right, keyboard.Key.up,
+    keyboard.Key.down, keyboard.Key.home, keyboard.Key.end, keyboard.Key.esc,
+})
 SPI_GETWORKAREA = 0x0030
 user32.SystemParametersInfoW.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
 user32.SystemParametersInfoW.restype = ctypes.c_int
@@ -133,7 +145,7 @@ class WordCounter:
         config = read_json(CONFIG_FILE, {})
         if not isinstance(config, dict):
             config = {}
-        self.config = {**DEFAULT_CONFIG, **config}
+        self._apply_config(config)
         self.paused = False
         self.in_word = False
         self.active_day = date.today().isoformat()
@@ -147,6 +159,12 @@ class WordCounter:
         self.icon = None
         self.listener = None
         self.stats_window_open = False
+
+    def _apply_config(self, config):
+        self.config = {**DEFAULT_CONFIG, **config}
+        # Pre-normalized once per config change instead of on every keystroke.
+        self.excluded_processes = normalize_process_names(self.config.get("excluded_processes"))
+        self.allowed_processes = normalize_process_names(self.config.get("allowed_processes"))
 
     def save(self, force=False):
         with self.lock:
@@ -183,22 +201,15 @@ class WordCounter:
         name = self.last_process_name
         if not name:
             return False
-        excluded = normalize_process_names(self.config.get("excluded_processes"))
-        if name in excluded:
+        if name in self.excluded_processes:
             return False
         if self.config.get("privacy_mode", False):
-            return name in normalize_process_names(self.config.get("allowed_processes"))
+            return name in self.allowed_processes
         return True
 
     @staticmethod
     def modifier_name(key):
-        if key in (keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r):
-            return "ctrl"
-        if key in (keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.alt_gr):
-            return "alt"
-        if key in (keyboard.Key.cmd, keyboard.Key.cmd_l, keyboard.Key.cmd_r):
-            return "win"
-        return None
+        return MODIFIER_KEYS.get(key)
 
     def on_press(self, key):
         with self.lock:
@@ -229,10 +240,7 @@ class WordCounter:
                     self.counts[self.active_day] = self.counts.get(self.active_day, 0) + 1
                     self.dirty = True
                 self.in_word = is_word_char
-            elif key in (keyboard.Key.space, keyboard.Key.enter, keyboard.Key.tab,
-                         keyboard.Key.backspace, keyboard.Key.delete, keyboard.Key.left,
-                         keyboard.Key.right, keyboard.Key.up, keyboard.Key.down,
-                         keyboard.Key.home, keyboard.Key.end, keyboard.Key.esc):
+            elif key in NAV_KEYS:
                 self.in_word = False
 
     def on_release(self, key):
@@ -301,10 +309,14 @@ class WordCounter:
             root.destroy()
         threading.Thread(target=show, daemon=True).start()
 
-    def summary(self):
+    def _snapshot_counts(self):
         with self.lock:
             self.roll_day()
-            counts = dict(self.counts)
+            return dict(self.counts)
+
+    def summary(self, counts=None):
+        if counts is None:
+            counts = self._snapshot_counts()
         today = date.today()
         def total(days):
             values = [counts.get((today - timedelta(days=i)).isoformat(), 0) for i in range(days)]
@@ -315,21 +327,20 @@ class WordCounter:
         return {
             "Today": counts.get(today.isoformat(), 0),
             "Yesterday": counts.get((today - timedelta(days=1)).isoformat(), 0),
-            "7-day average (calendar days)": round(t7 / 7, 1),
-            "30-day average (calendar days)": round(t30 / 30, 1),
-            "7-day average (active days)": round(t7 / a7, 1) if a7 else 0,
-            "30-day average (active days)": round(t30 / a30, 1) if a30 else 0,
+            "7-day average (calendar days)": int(round(t7 / 7, 0)),
+            "30-day average (calendar days)": int(round(t30 / 30, 0)),
+            "7-day average (active days)": int(round(t7 / a7, 0)) if a7 else 0,
+            "30-day average (active days)": int(round(t30 / a30, 0)) if a30 else 0,
             "Best day": max(counts.values(), default=0),
             "All-time total": sum(counts.values()),
             "First recorded day": recorded_days[0] if recorded_days else "—",
             "Last recorded day": recorded_days[-1] if recorded_days else "—",
         }
 
-    def recent_daily_counts(self, days=7):
+    def recent_daily_counts(self, days=7, counts=None):
         """Oldest-to-newest (date, count) pairs for the last `days` calendar days."""
-        with self.lock:
-            self.roll_day()
-            counts = dict(self.counts)
+        if counts is None:
+            counts = self._snapshot_counts()
         today = date.today()
         return [((today - timedelta(days=i)).isoformat(),
                   counts.get((today - timedelta(days=i)).isoformat(), 0))
@@ -379,9 +390,10 @@ class WordCounter:
                 def redraw():
                     if not root.winfo_exists():
                         return
-                    for name, value in self.summary().items():
+                    counts = self._snapshot_counts()
+                    for name, value in self.summary(counts).items():
                         rows[name].configure(text=f"{value:,}" if isinstance(value, (int, float)) else str(value))
-                    self.draw_histogram(histogram, self.recent_daily_counts(7))
+                    self.draw_histogram(histogram, self.recent_daily_counts(7, counts))
                     with self.lock:
                         status.configure(text=("PAUSED" if self.paused else "TRACKING") +
                                          (" · Allowlist privacy mode" if self.config.get("privacy_mode")
@@ -415,7 +427,7 @@ class WordCounter:
             self.show_error("Settings file is not a JSON object.")
             return
         with self.lock:
-            self.config = {**DEFAULT_CONFIG, **loaded}
+            self._apply_config(loaded)
             self.in_word = False
         self.refresh_menu()
 
