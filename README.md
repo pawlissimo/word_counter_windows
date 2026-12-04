@@ -12,6 +12,11 @@ py -m pip install -r requirements.txt
 py word_counter.py
 ```
 
+Note. The easies way to run the script (after creating a virtual environment):
+```shell
+<full path to>/word_counter_windows/.venv/Scripts/python.exe word_counter.py
+```
+
 For a terminal-free launch, use `pythonw.exe word_counter.py` (or toggle **Start with Windows** in the tray). When enabled, autostart is saved for the current Windows user under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, referencing the current script path. Do not move the script afterward without toggling autostart off/on.
 
 ## System tray
