@@ -400,8 +400,6 @@ class WordCounter:
         if counts is None:
             counts = self._snapshot_counts()
         today = date.today()
-        words_per_page = self.page_setup()[3]
-        pages_note = "A4 pages"
         def total(days):
             values = [counts.get((today - timedelta(days=i)).isoformat(), 0) for i in range(days)]
             return sum(values), sum(v > 0 for v in values)
@@ -417,8 +415,6 @@ class WordCounter:
             "30-day average (active days)": int(round(t30 / a30, 0)) if a30 else 0,
             "Best day": max(counts.values(), default=0),
             "All-time total": sum(counts.values()),
-            f"Today ≈ {pages_note}": f"{counts.get(today.isoformat(), 0) / words_per_page:.1f}",
-            f"All-time ≈ {pages_note}": f"{sum(counts.values()) / words_per_page:,.1f}",
             "First recorded day": recorded_days[0] if recorded_days else "—",
             "Last recorded day": recorded_days[-1] if recorded_days else "—",
         }
@@ -438,7 +434,7 @@ class WordCounter:
     def _run_stats_window(self):
         root = tk.Tk()
         root.title("WordCounter")
-        width, height = 470, 640
+        width, height = 470, 580
         root.geometry(corner_geometry(width, height, "bottom-right"))
         root.resizable(False, False)
         frame = ttk.Frame(root, padding=18)
@@ -462,9 +458,11 @@ class WordCounter:
             row = ttk.Frame(frame)
             row.pack(fill="x", pady=3)
             ttk.Label(row, text=label).pack(side="left")
+            pages = ttk.Label(row, width=10, anchor="e", foreground="#666666")
+            pages.pack(side="right")
             value = ttk.Label(row, font=("Segoe UI", 10, "bold"))
             value.pack(side="right")
-            rows[label] = value
+            rows[label] = (value, pages)
         ttk.Separator(frame).pack(fill="x", pady=12)
         ttk.Label(frame, text="Last 7 days", font=("Segoe UI", 10, "bold")).pack(anchor="w")
         histogram = tk.Canvas(frame, width=430, height=150, highlightthickness=0)
@@ -478,10 +476,13 @@ class WordCounter:
             if not root.winfo_exists():
                 return
             counts = self._snapshot_counts()
-            for name, value in self.summary(counts).items():
-                rows[name].configure(text=f"{value:,}" if isinstance(value, (int, float)) else str(value))
-            self.draw_histogram(histogram, self.recent_daily_counts(7, counts))
             font, size, spacing, wpp = self.page_setup()
+            for name, value in self.summary(counts).items():
+                value_label, pages_label = rows[name]
+                numeric = isinstance(value, (int, float))
+                value_label.configure(text=f"{value:,}" if numeric else str(value))
+                pages_label.configure(text=f"≈ {value / wpp:,.1f} p." if numeric else "")
+            self.draw_histogram(histogram, self.recent_daily_counts(7, counts))
             with self.lock:
                 status.configure(text=("PAUSED" if self.paused else "TRACKING") +
                                  (" · Allowlist privacy mode" if self.config.get("privacy_mode")
@@ -499,7 +500,7 @@ class WordCounter:
     def _run_today_overlay(self):
         root = tk.Tk()
         root.title("WordCounter — Today")
-        width, height = 160, 60
+        width, height = 230, 60
         pos = self.today_overlay_pos
         if pos and position_on_screen(*pos, width, height):
             root.geometry(f"{width}x{height}+{pos[0]}+{pos[1]}")
@@ -546,7 +547,8 @@ class WordCounter:
             with self.lock:
                 self.roll_day()
                 today_count = self.counts.get(self.active_day, 0)
-            value.configure(text=f"{today_count:,}")
+            wpp = self.page_setup()[3]
+            value.configure(text=f"{today_count:,} w. ~ {today_count / wpp:,.1f} p.")
             root.after(1000, redraw)
 
         root.protocol("WM_DELETE_WINDOW", close)
