@@ -37,6 +37,22 @@ DEFAULT_CONFIG = {
         "keepass.exe", "keepassxc.exe", "bitwarden.exe", "1password.exe",
         "lastpass.exe", "credentialuibroker.exe"
     ],
+    # Page estimate settings (A4, 2.54 cm margins). See WORDS_PER_A4_PAGE for supported values.
+    "page_font": "Courier New",
+    "page_font_size": 14,
+    "page_line_spacing": 1.5,
+}
+
+# Approximate words per A4 page (plain continuous text, 2.54 cm margins).
+# Times New Roman 12pt anchors on https://pocketnote.app/uk/tools/words-to-pages (~500 single / ~250 double); the rest are
+# estimates from character widths and line heights, not measured values.
+WORDS_PER_A4_PAGE = {
+    ("Times New Roman", 12, 1.5): 333, ("Times New Roman", 12, 2.0): 250,
+    ("Times New Roman", 14, 1.5): 245, ("Times New Roman", 14, 2.0): 184,
+    ("Arial", 12, 1.5): 300, ("Arial", 12, 2.0): 225,
+    ("Arial", 14, 1.5): 220, ("Arial", 14, 2.0): 165,
+    ("Courier New", 12, 1.5): 247, ("Courier New", 12, 2.0): 185,
+    ("Courier New", 14, 1.5): 181, ("Courier New", 14, 2.0): 136,
 }
 
 user32 = ctypes.windll.user32
@@ -365,10 +381,27 @@ class WordCounter:
             self.roll_day()
             return dict(self.counts)
 
+    def page_setup(self):
+        """(font, size, spacing, words_per_page) from config, falling back to defaults if invalid."""
+        with self.lock:
+            font = self.config.get("page_font")
+            size = self.config.get("page_font_size")
+            spacing = self.config.get("page_line_spacing")
+        try:
+            key = (font, int(size), float(spacing))
+        except (TypeError, ValueError):
+            key = None
+        if key not in WORDS_PER_A4_PAGE:
+            key = (DEFAULT_CONFIG["page_font"], DEFAULT_CONFIG["page_font_size"],
+                   DEFAULT_CONFIG["page_line_spacing"])
+        return (*key, WORDS_PER_A4_PAGE[key])
+
     def summary(self, counts=None):
         if counts is None:
             counts = self._snapshot_counts()
         today = date.today()
+        words_per_page = self.page_setup()[3]
+        pages_note = "A4 pages"
         def total(days):
             values = [counts.get((today - timedelta(days=i)).isoformat(), 0) for i in range(days)]
             return sum(values), sum(v > 0 for v in values)
@@ -384,6 +417,8 @@ class WordCounter:
             "30-day average (active days)": int(round(t30 / a30, 0)) if a30 else 0,
             "Best day": max(counts.values(), default=0),
             "All-time total": sum(counts.values()),
+            f"Today ≈ {pages_note}": f"{counts.get(today.isoformat(), 0) / words_per_page:.1f}",
+            f"All-time ≈ {pages_note}": f"{sum(counts.values()) / words_per_page:,.1f}",
             "First recorded day": recorded_days[0] if recorded_days else "—",
             "Last recorded day": recorded_days[-1] if recorded_days else "—",
         }
@@ -403,7 +438,7 @@ class WordCounter:
     def _run_stats_window(self):
         root = tk.Tk()
         root.title("WordCounter")
-        width, height = 470, 560
+        width, height = 470, 640
         root.geometry(corner_geometry(width, height, "bottom-right"))
         root.resizable(False, False)
         frame = ttk.Frame(root, padding=18)
@@ -446,10 +481,12 @@ class WordCounter:
             for name, value in self.summary(counts).items():
                 rows[name].configure(text=f"{value:,}" if isinstance(value, (int, float)) else str(value))
             self.draw_histogram(histogram, self.recent_daily_counts(7, counts))
+            font, size, spacing, wpp = self.page_setup()
             with self.lock:
                 status.configure(text=("PAUSED" if self.paused else "TRACKING") +
                                  (" · Allowlist privacy mode" if self.config.get("privacy_mode")
-                                  else " · Exclusion-list mode"))
+                                  else " · Exclusion-list mode") +
+                                 f"\nPages: {font} {size}pt, spacing {spacing:g} (~{wpp} words/page)")
             root.after(1000, redraw)
 
         root.protocol("WM_DELETE_WINDOW", close)
